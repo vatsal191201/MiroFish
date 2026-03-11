@@ -1,16 +1,18 @@
-"""Zep Graph 分页读取工具。
+"""Zep Graph paginated read utility.
 
-Zep 的 node/edge 列表接口使用 UUID cursor 分页，
-本模块封装自动翻页逻辑（含单页重试），对调用方透明地返回完整列表。
+Zep's node/edge list APIs use UUID cursor pagination.
+This module wraps auto-paging logic (with per-page retry), transparently returning complete lists to the caller.
 """
 
 from __future__ import annotations
 
 import time
+import threading
 from collections.abc import Callable
 from typing import Any
 
 from zep_cloud import InternalServerError
+from zep_cloud.core.api_error import ApiError
 from zep_cloud.client import Zep
 
 from .logger import get_logger
@@ -22,6 +24,24 @@ _MAX_NODES = 2000
 _DEFAULT_MAX_RETRIES = 3
 _DEFAULT_RETRY_DELAY = 2.0  # seconds, doubles each retry
 
+# Rate limiter for Zep API calls (FREE plan: 5 req/min)
+_rate_lock = threading.Lock()
+_last_zep_request_time = 0.0
+_MIN_ZEP_INTERVAL = 13.0  # seconds between requests
+
+
+def _wait_for_zep_rate_limit():
+    """Enforce minimum interval between Zep API requests."""
+    global _last_zep_request_time
+    with _rate_lock:
+        now = time.time()
+        elapsed = now - _last_zep_request_time
+        if elapsed < _MIN_ZEP_INTERVAL:
+            wait_time = _MIN_ZEP_INTERVAL - elapsed
+            logger.info(f"Zep rate limiter: waiting {wait_time:.1f}s before next API call")
+            time.sleep(wait_time)
+        _last_zep_request_time = time.time()
+
 
 def _fetch_page_with_retry(
     api_call: Callable[..., list[Any]],
@@ -31,7 +51,7 @@ def _fetch_page_with_retry(
     page_description: str = "page",
     **kwargs: Any,
 ) -> list[Any]:
-    """单页请求，失败时指数退避重试。仅重试网络/IO类瞬态错误。"""
+    """Single page request with exponential backoff retry. Retries transient errors and 429 rate limits."""
     if max_retries < 1:
         raise ValueError("max_retries must be >= 1")
 
@@ -39,8 +59,23 @@ def _fetch_page_with_retry(
     delay = retry_delay
 
     for attempt in range(max_retries):
+        _wait_for_zep_rate_limit()
         try:
             return api_call(*args, **kwargs)
+        except ApiError as e:
+            if e.status_code == 429:
+                last_exception = e
+                # Rate limited - wait longer (retry-after is typically 60s)
+                wait = max(30, 60 * (attempt + 1))
+                if attempt < max_retries - 1:
+                    logger.warning(
+                        f"Zep {page_description} rate limited (429), waiting {wait}s before retry {attempt + 2}/{max_retries}..."
+                    )
+                    time.sleep(wait)
+                else:
+                    logger.error(f"Zep {page_description} still rate limited after {max_retries} attempts")
+            else:
+                raise
         except (ConnectionError, TimeoutError, OSError, InternalServerError) as e:
             last_exception = e
             if attempt < max_retries - 1:
@@ -64,7 +99,7 @@ def fetch_all_nodes(
     max_retries: int = _DEFAULT_MAX_RETRIES,
     retry_delay: float = _DEFAULT_RETRY_DELAY,
 ) -> list[Any]:
-    """分页获取图谱节点，最多返回 max_items 条（默认 2000）。每页请求自带重试。"""
+    """Fetch graph nodes with pagination, returning at most max_items (default 2000). Each page request has built-in retry."""
     all_nodes: list[Any] = []
     cursor: str | None = None
     page_num = 0
@@ -109,7 +144,7 @@ def fetch_all_edges(
     max_retries: int = _DEFAULT_MAX_RETRIES,
     retry_delay: float = _DEFAULT_RETRY_DELAY,
 ) -> list[Any]:
-    """分页获取图谱所有边，返回完整列表。每页请求自带重试。"""
+    """Fetch all graph edges with pagination, returning the complete list. Each page request has built-in retry."""
     all_edges: list[Any] = []
     cursor: str | None = None
     page_num = 0
